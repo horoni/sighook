@@ -141,14 +141,13 @@ static inline bool sg_install(void *address, void *hook, void **origin, sg_type 
           uintptr_t page = (uintptr_t)address & ~(page_size - 1);
           mprotect((void *)page, page_size, PROT_READ | PROT_WRITE | PROT_EXEC);
 
+          atomic_store_explicit(&g_hooks[i].active, true, memory_order_release);
           atomic_store_explicit((_Atomic uint32_t *)address, BRK_FUNC_HOOK, memory_order_release);
 
           flush_cache(address, (char *)address + 4);
           mprotect((void *)page, page_size, PROT_READ | PROT_EXEC);
 
           syscall(__NR_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0);
-
-          atomic_store_explicit(&g_hooks[i].active, true, memory_order_release);
 
           return true;
         }
