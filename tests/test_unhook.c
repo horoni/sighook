@@ -17,7 +17,7 @@ void test_hook_cb(ucontext_t *uc) {
     g_hook_hits++;
 }
 
-__attribute__((noinline))
+__attribute__((noinline, noclone))
 int add(int a, int b) {
     return a + b;
 }
