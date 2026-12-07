@@ -266,6 +266,9 @@ static bool sg_install(void *address, void *hook, void **origin, sg_type type) {
         return false;
     }
 
+    if (origin)
+        *origin = tramp;
+
     atomic_store_explicit(&entry->active, true, memory_order_release);
     atomic_store_explicit((_Atomic uint32_t *)address, BRK_HOOK_INSN,
                           memory_order_release);
@@ -273,9 +276,6 @@ static bool sg_install(void *address, void *hook, void **origin, sg_type type) {
     flush_cache(address, (char *)address + 4);
     mprotect((void *)page, page_size, PROT_READ | PROT_EXEC);
     sync_core();
-
-    if (origin)
-        *origin = tramp;
 
     mtx_unlock(&g_hook_lock);
     return true;
