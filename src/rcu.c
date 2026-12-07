@@ -48,7 +48,7 @@ static mtx_t             g_rcu_lock;
 static int               g_probe_sig = -1;
 static struct sigaction  g_old_probe;
 
-static _Thread_local atomic_bool tls_in_trap = false;
+static _Thread_local atomic_bool g_tls_in_trap = false;
 
 inline static pid_t rcu_self_tid(void) {
     return (pid_t)syscall(__NR_gettid);
@@ -157,7 +157,7 @@ static void rcu_probe_handler(int sig, siginfo_t *info, void *context) {
             uint64_t old = atomic_load_explicit(&slot->seq,
                                                 memory_order_relaxed);
             if (seq > old) {
-                bool in_trap = atomic_load_explicit(&tls_in_trap,
+                bool in_trap = atomic_load_explicit(&g_tls_in_trap,
                                                     memory_order_relaxed);
                 uintptr_t pc = in_trap ? RCU_UNSAFE_PC
                     : (uintptr_t)uc->uc_mcontext.pc;
@@ -266,13 +266,13 @@ void sg_rcu_deinit(void) {
 }
 
 void sg_rcu_trap_enter(void) {
-    atomic_store_explicit(&tls_in_trap, true, memory_order_relaxed);
+    atomic_store_explicit(&g_tls_in_trap, true, memory_order_relaxed);
     atomic_signal_fence(memory_order_seq_cst);
 }
 
 void sg_rcu_trap_leave(void) {
     atomic_signal_fence(memory_order_seq_cst);
-    atomic_store_explicit(&tls_in_trap, false, memory_order_relaxed);
+    atomic_store_explicit(&g_tls_in_trap, false, memory_order_relaxed);
 }
 
 bool sg_rcu_synchronize(sg_rcu_unsafe_fn unsafe, void *context,

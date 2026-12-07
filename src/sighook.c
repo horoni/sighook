@@ -50,7 +50,7 @@ static mtx_t            g_hook_lock;
 static mtx_t            g_unhook_lock;
 static atomic_bool      g_inited = false;
 
-static _Thread_local bool tls_in_hook = false;
+static _Thread_local bool g_tls_in_hook = false;
 
 static bool g_sync_core = false;
 
@@ -98,7 +98,7 @@ static void unified_trap_handler(int sig, siginfo_t *info, void *context) {
     int saved_errno = errno;
 
     sg_rcu_trap_enter();
-    tls_in_hook = true;
+    g_tls_in_hook = true;
 
     ucontext_t *uc = (ucontext_t *)context;
     uint64_t pc = uc->uc_mcontext.pc;
@@ -117,7 +117,7 @@ static void unified_trap_handler(int sig, siginfo_t *info, void *context) {
         forward_trap(sig, info, context);
     }
 
-    tls_in_hook = false;
+    g_tls_in_hook = false;
     sg_rcu_trap_leave();
     errno = saved_errno;
 }
@@ -303,7 +303,7 @@ static bool hook_is_unsafe(uintptr_t pc, void *context) {
 bool sg_unhook(void *address) {
     if (!address || !atomic_load_explicit(&g_inited, memory_order_acquire))
         return false;
-    if (tls_in_hook)
+    if (g_tls_in_hook)
         return false;
 
     mtx_lock(&g_unhook_lock);
