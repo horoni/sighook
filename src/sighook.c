@@ -103,13 +103,16 @@ static void unified_trap_handler(int sig, siginfo_t *info, void *context) {
 
     ucontext_t *uc = (ucontext_t *)context;
     uint64_t pc = uc->uc_mcontext.pc;
-    uint32_t insn = *(uint32_t *)pc;
     struct hook_entry *entry = NULL;
 
-    if (BRK_HOOK_INSN == insn) {
-        entry = find_hook(pc, false);
-    } else if (TRAP_BRKPT == info->si_code) {
-        entry = find_hook(pc, true);
+    if (TRAP_BRKPT == info->si_code && pc && !(pc & 0x3)) {
+        uint32_t insn = atomic_load_explicit((_Atomic uint32_t *)(uintptr_t)pc,
+                                             memory_order_acquire);
+        if (BRK_HOOK_INSN == insn) {
+            entry = find_hook(pc, false);
+        } else if (TRAP_BRKPT == info->si_code) {
+            entry = find_hook(pc, true);
+        }
     }
 
     if (entry) {
