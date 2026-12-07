@@ -4,6 +4,7 @@
  */
 
 #define _GNU_SOURCE
+#include <errno.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
@@ -18,9 +19,11 @@
 
 #include "sighook.h"
 #include "emit.h"
+#include "rcu.h"
 
-#define BRK_FUNC_HOOK 0xd4201dc0 /* brk #0xee */
+#define BRK_HOOK_INSN 0xd4201dc0 /* brk #0xee */
 #define MAX_HOOKS 128
+#define SG_RCU_TIMEOUT_MS 1000
 
 typedef enum {
     SG_HOOK_CTX,
@@ -32,128 +35,250 @@ struct hook_entry {
     void        *hook;
     void        *trampoline;
     uint32_t     insn;
+    int          tramp_len;
     sg_type      type;
-    atomic_bool  in_use;
-    atomic_bool  active;
+    atomic_bool  in_use;   /* slot acquired */
+    atomic_bool  active;   /* brk insn writed */
+    atomic_bool  retiring; /* detached, wait for rcu */
 };
 
 static struct hook_entry g_hooks[MAX_HOOKS];
 
 static struct sigaction g_old_trap;
-static atomic_int       g_trap_refs = 0;
+static sg_allocator_t   g_alloc;
+static mtx_t            g_hook_lock;
+static mtx_t            g_unhook_lock;
+static atomic_bool      g_inited = false;
 
-static const sg_allocator_t *g_alloc = NULL;
+static _Thread_local bool tls_in_hook = false;
 
-static void unified_trap_handler(int sig, siginfo_t *info, void *context) {
-    atomic_fetch_add_explicit(&g_trap_refs, 1, memory_order_acquire);
-    ucontext_t *uc = (ucontext_t *)context;
-    uint64_t pc = uc->uc_mcontext.pc;
-    uint32_t insn = *(uint32_t *)pc;
+static bool g_sync_core = false;
 
-    if (insn != BRK_FUNC_HOOK) {
-        if ((insn & 0xFFE0001F) != 0xD4200000) {
-            atomic_fetch_sub_explicit(&g_trap_refs, 1, memory_order_release);
-            return;
-        }
-        goto end;
-    }
-
+static struct hook_entry *find_hook(uintptr_t pc, bool retiring_only) {
     for (int i = 0; i < MAX_HOOKS; i++) {
-        if (false == atomic_load_explicit(&g_hooks[i].active,
-                                          memory_order_acquire))
+        bool active = atomic_load_explicit(&g_hooks[i].active,
+                                         memory_order_acquire);
+        bool retiring = atomic_load_explicit(&g_hooks[i].retiring,
+                                         memory_order_acquire);
+
+        if (!active && !retiring)
             continue;
-        if (g_hooks[i].target != (void *)pc)
+        if ((uintptr_t)g_hooks[i].target != pc)
+            continue;
+        if (retiring_only && !retiring)
             continue;
 
-        if (SG_HOOK_CTX == g_hooks[i].type) {
-            uc->uc_mcontext.pc = (uint64_t)g_hooks[i].trampoline;
-            ((hook_cb_t)g_hooks[i].hook)(uc);
-        } else if (SG_HOOK_DETOUR == g_hooks[i].type) {
-            uc->uc_mcontext.pc = (uint64_t)g_hooks[i].hook;
-        }
-        atomic_fetch_sub_explicit(&g_trap_refs, 1, memory_order_release);
-        return;
+        return &g_hooks[i];
     }
 
-end:
-    atomic_fetch_sub_explicit(&g_trap_refs, 1, memory_order_release);
+    return NULL;
+}
 
+inline static void dispatch_hook(struct hook_entry *entry, ucontext_t *uc) {
+    if (SG_HOOK_CTX == entry->type) {
+        uc->uc_mcontext.pc = (uint64_t)entry->trampoline;
+        ((hook_cb_t)entry->hook)(uc);
+    } else if (SG_HOOK_DETOUR == entry->type) {
+        uc->uc_mcontext.pc = (uint64_t)entry->hook;
+    }
+}
+
+inline static void forward_trap(int sig, siginfo_t *info, void *context) {
     if (g_old_trap.sa_flags & SA_SIGINFO) {
         g_old_trap.sa_sigaction(sig, info, context);
-    } else if (g_old_trap.sa_handler == SIG_DFL) {
+    } else if (SIG_DFL == g_old_trap.sa_handler) {
         signal(sig, SIG_DFL);
         raise(sig);
-    } else if (g_old_trap.sa_handler != SIG_IGN) {
+    } else if (SIG_IGN != g_old_trap.sa_handler) {
         g_old_trap.sa_handler(sig);
     }
 }
 
-bool sg_init(const sg_allocator_t *alloc) {
-    g_alloc = alloc ? alloc : &sg_alloc_mmap;
+static void unified_trap_handler(int sig, siginfo_t *info, void *context) {
+    int saved_errno = errno;
 
-    syscall(__NR_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0);
+    sg_rcu_trap_enter();
+    tls_in_hook = true;
+
+    ucontext_t *uc = (ucontext_t *)context;
+    uint64_t pc = uc->uc_mcontext.pc;
+    uint32_t insn = *(uint32_t *)pc;
+    struct hook_entry *entry = NULL;
+
+    if (BRK_HOOK_INSN == insn) {
+        entry = find_hook(pc, false);
+    } else if (TRAP_BRKPT == info->si_code) {
+        entry = find_hook(pc, true);
+    }
+
+    if (entry) {
+        dispatch_hook(entry, uc);
+    } else {
+        forward_trap(sig, info, context);
+    }
+
+    tls_in_hook = false;
+    sg_rcu_trap_leave();
+    errno = saved_errno;
+}
+
+inline static void init_sync_core(void) {
+    long supported = syscall(__NR_membarrier, MEMBARRIER_CMD_QUERY, 0, 0);
+    if (supported <= 0)
+        return;
+
+    if (!(supported & MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE))
+        return;
+    if (syscall(__NR_membarrier,
+                MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE,
+                0, 0) == 0)
+        g_sync_core = true;
+}
+
+bool sg_init(const sg_allocator_t *alloc) {
+    bool expected = false;
+
+    if (!atomic_compare_exchange_strong_explicit(&g_inited, &expected, true,
+                                                 memory_order_acq_rel,
+                                                 memory_order_acquire))
+        return true;
+
+    if (alloc && alloc->alloc && alloc->free)
+        g_alloc = *alloc;
+    else
+        g_alloc = sg_alloc_mmap;
+
+    if (thrd_success != mtx_init(&g_hook_lock, mtx_plain))
+        goto fail;
+
+    if (thrd_success != mtx_init(&g_unhook_lock, mtx_plain)) {
+        mtx_destroy(&g_hook_lock);
+        goto fail;
+    }
+
+    init_sync_core();
+
+    if (!sg_rcu_init()) {
+        mtx_destroy(&g_unhook_lock);
+        mtx_destroy(&g_hook_lock);
+        goto fail;
+    }
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = unified_trap_handler;
-    sa.sa_flags = SA_SIGINFO;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigfillset(&sa.sa_mask);
 
-    sigaction(SIGTRAP, &sa, &g_old_trap);
+    if (sigaction(SIGTRAP, &sa, &g_old_trap) != 0) {
+        sg_rcu_deinit();
+        mtx_destroy(&g_unhook_lock);
+        mtx_destroy(&g_hook_lock);
+        goto fail;
+    }
+
     return true;
+
+fail:
+    atomic_store(&g_inited, false);
+    return false;
 }
 
-static inline bool sg_install(void *address, void *hook, void **origin, sg_type type) {
-    if (!address || !hook || !g_alloc) return false;
+inline static void sync_core(void) {
+    if (g_sync_core)
+        syscall(__NR_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE,
+                0, 0);
+}
 
+static bool sg_install(void *address, void *hook, void **origin, sg_type type) {
+    if (!address || !hook || !atomic_load_explicit(&g_inited,
+                                                   memory_order_acquire))
+        return false;
+	/* arm64 specific check: */
+    if ((uintptr_t)address & 0x3)
+        return false;
+
+    mtx_lock(&g_hook_lock);
+
+    for (int i = 0; i < MAX_HOOKS; i++) {
+        int in_use = atomic_load_explicit(&g_hooks[i].in_use,
+                                         memory_order_acquire);
+        if (in_use && g_hooks[i].target == address) {
+            mtx_unlock(&g_hook_lock);
+            return false;
+        }
+    }
+
+    struct hook_entry *entry = NULL;
     for (int i = 0; i < MAX_HOOKS; i++) {
         bool expected = false;
 
         if (atomic_compare_exchange_strong_explicit(
-                &g_hooks[i].in_use, &expected, true, memory_order_acq_rel,
-                memory_order_relaxed)) {
-          char *tramp = g_alloc->alloc(64);
-          if (!tramp) {
-              atomic_store_explicit(&g_hooks[i].in_use, false, memory_order_release);
-              return false;
-          }
-          int bytes = emit_trampoline(address, tramp);
-          if (bytes < 0) {
-              g_alloc->free(tramp, 64);
-              atomic_store_explicit(&g_hooks[i].in_use, false, memory_order_release);
-              return false;
-          }
-          flush_cache(tramp, &tramp[bytes]);
-
-          if (origin) {
-              *origin = tramp;
-          }
-
-          g_hooks[i].target = address;
-          g_hooks[i].hook = hook;
-          g_hooks[i].trampoline = tramp;
-          g_hooks[i].insn = *(uint32_t *)address;
-          g_hooks[i].type = type;
-
-          atomic_thread_fence(memory_order_release);
-
-          uintptr_t page_size = sysconf(_SC_PAGESIZE);
-          uintptr_t page = (uintptr_t)address & ~(page_size - 1);
-          mprotect((void *)page, page_size, PROT_READ | PROT_WRITE | PROT_EXEC);
-
-          atomic_store_explicit(&g_hooks[i].active, true, memory_order_release);
-          atomic_store_explicit((_Atomic uint32_t *)address, BRK_FUNC_HOOK, memory_order_release);
-
-          flush_cache(address, (char *)address + 4);
-          mprotect((void *)page, page_size, PROT_READ | PROT_EXEC);
-
-          syscall(__NR_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0);
-
-          return true;
+                &g_hooks[i].in_use, &expected, true,
+                memory_order_acq_rel, memory_order_relaxed)) {
+            entry = &g_hooks[i];
+            atomic_store_explicit(&entry->active, false, memory_order_relaxed);
+            atomic_store_explicit(&entry->retiring, false, memory_order_relaxed);
+            break;
         }
     }
 
-    return false;
+    if (!entry) {
+        mtx_unlock(&g_hook_lock);
+        return false;
+    }
+
+    char *tramp = g_alloc.alloc(64);
+    if (!tramp) {
+        atomic_store_explicit(&entry->in_use, false, memory_order_release);
+        mtx_unlock(&g_hook_lock);
+        return false;
+    }
+
+    int bytes = emit_trampoline(address, tramp);
+    if (bytes < 0) {
+        g_alloc.free(tramp, 64);
+        atomic_store_explicit(&entry->in_use, false, memory_order_release);
+        mtx_unlock(&g_hook_lock);
+        return false;
+    }
+    flush_cache(tramp, &tramp[bytes]);
+
+    entry->target = address;
+    entry->hook = hook;
+    entry->trampoline = tramp;
+    memcpy(&entry->insn, address, sizeof(entry->insn));
+    entry->tramp_len = bytes;
+    entry->type = type;
+
+    uintptr_t page_size = sysconf(_SC_PAGESIZE);
+    uintptr_t page = (uintptr_t)address & ~(page_size - 1);
+
+    if (mprotect((void *)page, page_size,
+                 PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        g_alloc.free(tramp, 64);
+        entry->target = NULL;
+        entry->hook = NULL;
+        entry->trampoline = NULL;
+        entry->tramp_len = 0;
+        atomic_store_explicit(&entry->in_use, false, memory_order_release);
+        mtx_unlock(&g_hook_lock);
+        return false;
+    }
+
+    atomic_store_explicit(&entry->active, true, memory_order_release);
+    atomic_store_explicit((_Atomic uint32_t *)address, BRK_HOOK_INSN,
+                          memory_order_release);
+
+    flush_cache(address, (char *)address + 4);
+    mprotect((void *)page, page_size, PROT_READ | PROT_EXEC);
+    sync_core();
+
+    if (origin)
+        *origin = tramp;
+
+    mtx_unlock(&g_hook_lock);
+    return true;
 }
 
 bool sg_inline(void *address, hook_cb_t hook) {
@@ -164,36 +289,93 @@ bool sg_detour(void *address, void *replace_call, void **origin_call) {
     return sg_install(address, replace_call, origin_call, SG_HOOK_DETOUR);
 }
 
+/* thread in trampoline is about call origin, dont free */
+static bool hook_is_unsafe(uintptr_t pc, void *context) {
+    struct hook_entry *entry = (struct hook_entry *)context;
+    uintptr_t tramp = (uintptr_t)entry->trampoline;
+
+    if (pc >= tramp && pc < tramp + (uintptr_t)entry->tramp_len)
+        return true;
+
+    return pc == (uintptr_t)entry->target;
+}
+
 bool sg_unhook(void *address) {
-    if (!address) return false;
+    if (!address || !atomic_load_explicit(&g_inited, memory_order_acquire))
+        return false;
+    if (tls_in_hook)
+        return false;
 
+    mtx_lock(&g_unhook_lock);
+    mtx_lock(&g_hook_lock);
+
+    struct hook_entry *entry = NULL;
     for (int i = 0; i < MAX_HOOKS; i++) {
-        if (atomic_load_explicit(&g_hooks[i].in_use, memory_order_acquire) &&
+        bool active = atomic_load_explicit(&g_hooks[i].active,
+                                         memory_order_acquire);
+        bool retiring = atomic_load_explicit(&g_hooks[i].retiring,
+                                         memory_order_acquire);
+
+        if ((active || retiring) &&
             g_hooks[i].target == address) {
-
-            uintptr_t page_size = sysconf(_SC_PAGESIZE);
-            uintptr_t page = (uintptr_t)address & ~(page_size - 1);
-            mprotect((void *)page, page_size, PROT_READ | PROT_WRITE | PROT_EXEC);
-
-            atomic_store_explicit((_Atomic uint32_t *)address, g_hooks[i].insn, memory_order_release);
-
-            flush_cache(address, (char *)address + 4);
-            mprotect((void *)page, page_size, PROT_READ | PROT_EXEC);
-
-            syscall(__NR_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0);
-
-            while (atomic_load_explicit(&g_trap_refs, memory_order_acquire)) {
-                thrd_yield();
-            }
-
-            atomic_store_explicit(&g_hooks[i].active, false, memory_order_release);
-            g_alloc->free(g_hooks[i].trampoline, 64);
-            g_hooks[i].target = NULL;
-            atomic_store_explicit(&g_hooks[i].in_use, false, memory_order_release);
-
-            return true;
+            entry = &g_hooks[i];
+            break;
         }
     }
 
-    return false;
+    if (!entry) {
+        mtx_unlock(&g_hook_lock);
+        mtx_unlock(&g_unhook_lock);
+        return false;
+    }
+
+    if (atomic_load_explicit(&entry->active, memory_order_acquire)) {
+        atomic_store_explicit(&entry->retiring, true, memory_order_release);
+
+        uintptr_t page_size = sysconf(_SC_PAGESIZE);
+        uintptr_t page = (uintptr_t)address & ~(page_size - 1);
+
+        if (mprotect((void *)page, page_size,
+                     PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+            atomic_store_explicit(&entry->retiring, false, memory_order_release);
+            mtx_unlock(&g_hook_lock);
+            mtx_unlock(&g_unhook_lock);
+            return false;
+        }
+
+        atomic_store_explicit((_Atomic uint32_t *)address, entry->insn,
+                              memory_order_release);
+
+        flush_cache(address, (char *)address + 4);
+        mprotect((void *)page, page_size, PROT_READ | PROT_EXEC);
+        sync_core();
+
+        atomic_store_explicit(&entry->active, false, memory_order_release);
+    }
+
+    mtx_unlock(&g_hook_lock);
+
+    bool safe = sg_rcu_synchronize(hook_is_unsafe, entry, SG_RCU_TIMEOUT_MS);
+
+    mtx_lock(&g_hook_lock);
+    if (safe) {
+        /*
+         * origin_call is valid only until the hook is detached; a detour
+         * replacement must not call it after that point.
+         */
+        g_alloc.free(entry->trampoline, 64);
+
+        entry->target = NULL;
+        entry->hook = NULL;
+        entry->trampoline = NULL;
+        entry->insn = 0;
+        entry->tramp_len = 0;
+        atomic_store_explicit(&entry->active, false, memory_order_release);
+        atomic_store_explicit(&entry->retiring, false, memory_order_release);
+        atomic_store_explicit(&entry->in_use, false, memory_order_release);
+    }
+    mtx_unlock(&g_hook_lock);
+
+    mtx_unlock(&g_unhook_lock);
+    return safe;
 }
