@@ -5,9 +5,12 @@ project(sighook LANGUAGES C ASM)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
+find_package(Threads REQUIRED)
+
 file(GLOB_RECURSE LIB_SRCS "src/*.c" "src/*.s")
 
 add_library(sighook STATIC ${LIB_SRCS})
+target_link_libraries(sighook PUBLIC Threads::Threads)
 
 target_include_directories(sighook PUBLIC 
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

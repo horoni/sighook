@@ -1,4 +1,4 @@
-.PHONY   := all test clean valgrind
+.PHONY: all test clean valgrind
 
 PROJECT   := sighook
 LIB_NAME  := lib$(PROJECT).a
@@ -18,8 +18,8 @@ CC       := gcc
 AS       := as
 AR       := ar
 WARNINGS := -Wall -Wextra -Wpedantic
-CFLAGS   := $(WARNINGS) -std=c11 -I$(INC_DIR) -O2 -fPIC
-LDFLAGS  := -flto
+CFLAGS   := $(WARNINGS) -std=c11 -I$(INC_DIR) -O2 -fPIC -pthread
+LDFLAGS  := -flto -pthread
 
 RM    := rm -f
 RMF   := rm -rf
